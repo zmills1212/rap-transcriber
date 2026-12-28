@@ -53,3 +53,8 @@ outputs/logs/
 # Backup files
 *.bak
 .env
+
+# Segment data: contains full lyrics and local paths
+training_data/segment_manifest*
+training_data/segment_transcripts*
+training_data/test_review/

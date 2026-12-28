@@ -35,6 +35,8 @@ OUTPUT_DIR = PROJECT_DIR / "training" / "hf_dataset" / "rap_transcription"
 
 TARGET_SR = 16000
 VAL_SPLIT = 0.15
+N_TEST_SONGS = 15
+SPLITS_PATH = DATA_DIR / "splits.json"
 
 
 # =============================================================================
@@ -183,6 +185,29 @@ def build_dataset(include_augmented: bool = True) -> DatasetDict:
 # Segmented Dataset (30s chunks with aligned lyrics)
 # =============================================================================
 
+def load_splits() -> Dict[str, List[str]]:
+    """
+    Which songs are for validation and testing. Everything else is training.
+
+    Saved on first use and never reshuffled, so rebuilding the dataset or adding
+    songs can't move a test song into training. Copies of one song stay together.
+    """
+    if SPLITS_PATH.exists():
+        return json.loads(SPLITS_PATH.read_text())
+
+    from training.export_pairs import song_name
+    by_title = {}
+    for sample in load_original_samples():
+        by_title.setdefault(song_name(sample).lower(), []).append(sample["id"])
+    titles = sorted(by_title)
+    np.random.default_rng(42).shuffle(titles)
+    n_val = int(len(titles) * VAL_SPLIT)
+    pick = lambda group: sorted(i for t in group for i in by_title[t])
+    splits = {"validation": pick(titles[:n_val]), "test": pick(titles[n_val:n_val + N_TEST_SONGS])}
+    SPLITS_PATH.write_text(json.dumps(splits, indent=2))
+    return splits
+
+
 def build_segmented_dataset() -> DatasetDict:
     """Build dataset from 30s segmented audio with aligned lyrics."""
     seg_manifest = DATA_DIR / "segment_manifest.json"
@@ -200,17 +225,10 @@ def build_segmented_dataset() -> DatasetDict:
 
     print(f"\nLoading segmented data: {len(segments)} segments")
 
-    # Group by source song to keep all chunks of a song in same split
-    np.random.seed(42)
-    by_source = {}
-    for seg in segments:
-        src = seg.get("original_sample_id", "unknown")
-        by_source.setdefault(src, []).append(seg)
-
-    source_ids = list(by_source.keys())
-    np.random.shuffle(source_ids)
-    n_val = max(1, int(len(source_ids) * VAL_SPLIT))
-    val_sources = set(source_ids[:n_val])
+    splits = load_splits()
+    val_sources, test_sources = set(splits["validation"]), set(splits["test"])
+    held_out = [s for s in segments if s.get("original_sample_id") in test_sources]
+    segments = [s for s in segments if s.get("original_sample_id") not in test_sources]
 
     train_entries = []
     val_entries = []
@@ -231,8 +249,11 @@ def build_segmented_dataset() -> DatasetDict:
         else:
             train_entries.append(entry)
 
-    print(f"  Train: {len(train_entries)}")
-    print(f"  Val:   {len(val_entries)}")
+    n_songs = lambda ids: len({s["original_sample_id"] for s in segments} & ids)
+    all_ids = {s["original_sample_id"] for s in segments}
+    print(f"  Train: {len(train_entries)} segments, {n_songs(all_ids - val_sources)} songs")
+    print(f"  Val:   {len(val_entries)} segments, {n_songs(val_sources)} songs")
+    print(f"  Test:  {len(held_out)} segments, {len({s['original_sample_id'] for s in held_out})} songs (held out, not in the dataset)")
     print(f"  Skipped: {skipped}")
 
     print("\nBuilding dataset (paths only)...")
