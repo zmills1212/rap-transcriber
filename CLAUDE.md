@@ -123,8 +123,11 @@ python -m training.fine_tune --evaluate
 ### Full Pipeline (run in order)
 ```bash
 python -m training.clean_lyrics --fix
-python -m training.segment_audio
-python -m training.model_filter --remove --threshold 0.12
+python -m training.segment_audio                    # cuts the audio; its lyric labels are only approximate
+python -m training.realign_segments --transcribe    # untuned Whisper, ~20 min
+python -m training.realign_segments                 # exact lyric boundaries + filtering
+python -m training.realign_segments --retry         # second pass on dropped clips, ~45 min
+python -m training.realign_segments
 python -m training.prepare_dataset --segments
 caffeinate -i python -m training.fine_tune
 ```
@@ -201,6 +204,10 @@ Runs 1-8 counted case and punctuation as errors, so they can't be compared with 
 | Adapter from the 192-segment run | 62.1% | 19 |
 
 Fine-tuning has not beaten untuned Whisper yet. `model_filter` used the 62.1% adapter to choose the 616 segments.
+
+About half of those labels started or stopped more than 5 words off, so `realign_segments` replaced `model_filter`.
+It keeps 747 of 1,313 segments: 601 train / 96 validation / 50 held out for testing. The song split is fixed in
+`training_data/splits.json`; never train on its test songs. Scores on the new labels can't be compared with the table above.
 
 ## Verification Checks
 
