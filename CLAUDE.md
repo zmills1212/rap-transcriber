@@ -190,6 +190,18 @@ caffeinate -i python -m training.fine_tune
 | 7 | 192 (expanded + filtered) | 86.4% | More data, different val set |
 | 8 | 192 (re-filtered 0.12) | 86.4% | Same — plateau on whisper-small |
 
+Runs 1-8 counted case and punctuation as errors, so they can't be compared with the scores below.
+
+**Normalized WER (Dec 2026, same 86 validation segments, `python -m training.compare_models`):**
+
+| Model | WER | Repetition loops |
+|-------|-----|------------------|
+| Untuned whisper-small.en | 43.7% | 3 |
+| 530-segment run, step 425 | 45.3% | 12 |
+| Adapter from the 192-segment run | 62.1% | 19 |
+
+Fine-tuning has not beaten untuned Whisper yet. `model_filter` used the 62.1% adapter to choose the 616 segments.
+
 ## Verification Checks
 
 Before any training run, verify:
