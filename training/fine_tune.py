@@ -14,8 +14,8 @@ Usage:
 import os
 import sys
 import json
+import time
 import torch
-import evaluate
 import numpy as np
 import librosa
 from pathlib import Path
@@ -31,6 +31,8 @@ from transformers import (
     EarlyStoppingCallback,
 )
 from peft import LoraConfig, get_peft_model, PeftModel
+
+from training.metrics import corpus_wer
 
 
 # =============================================================================
@@ -97,6 +99,17 @@ class DataCollatorSpeechSeq2SeqWithPadding:
 # =============================================================================
 # Model Setup
 # =============================================================================
+
+def archive_previous_run():
+    """Move old checkpoints aside so --resume can't pick one from another run."""
+    old = list(OUTPUT_DIR.glob("checkpoint-*"))
+    if old:
+        dest = PROJECT_ROOT / "training" / f"backup_{time.strftime('%Y%m%d-%H%M%S')}"
+        dest.mkdir(parents=True)
+        for path in old:
+            path.rename(dest / path.name)
+        print(f"Moved {len(old)} checkpoints from an earlier run to {dest}")
+
 
 def setup_model_and_processor(model_size: str = "small"):
     """Load Whisper model and processor."""
@@ -243,8 +256,6 @@ def train(
     )
 
     # Metrics
-    wer_metric = evaluate.load("wer")
-
     def compute_metrics(pred):
         pred_ids = pred.predictions
         label_ids = pred.label_ids
@@ -254,8 +265,7 @@ def train(
         pred_str = processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True)
         label_str = processor.tokenizer.batch_decode(label_ids, skip_special_tokens=True)
 
-        wer = wer_metric.compute(predictions=pred_str, references=label_str)
-        return {"wer": wer}
+        return corpus_wer(label_str, pred_str)
 
     # Training arguments
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -284,6 +294,7 @@ def train(
 
         # Evaluation & saving
         eval_strategy="steps",
+        eval_on_start=not resume,  # step 0 = untuned Whisper, the score to beat
         eval_steps=eval_steps,
         predict_with_generate=True,
         generation_max_length=225,
@@ -291,7 +302,8 @@ def train(
         save_steps=eval_steps,
         save_total_limit=3,
         load_best_model_at_end=True,
-        metric_for_best_model="eval_loss",
+        # Loss keeps falling while transcriptions get worse, so select on WER
+        metric_for_best_model="wer",
         greater_is_better=False,
 
         # Logging
@@ -342,16 +354,20 @@ def train(
     print(f"  Early stopping:   patience {early_stopping_patience}")
     print(f"  Device:           {device}")
     print("=" * 60)
-    print("\nTraining will stop early if eval loss stops improving.")
+    print("\nTraining will stop early if WER stops improving.")
     print("You can also stop manually with Ctrl+C (progress saves).\n")
 
     try:
         _resume = bool(resume and list(OUTPUT_DIR.glob("checkpoint-*")))
         if _resume:
             print(f"  Resuming from latest checkpoint in {OUTPUT_DIR}")
+        else:
+            archive_previous_run()
         trainer.train(resume_from_checkpoint=_resume or None)
     except KeyboardInterrupt:
-        print("\n\nTraining interrupted! Saving current state...")
+        # Leave lora_adapter alone: a half-trained model shouldn't replace it
+        print("\n\nTraining interrupted. Checkpoints are saved; continue with --resume.")
+        return
 
     # Save the LoRA adapter
     ADAPTER_DIR.mkdir(parents=True, exist_ok=True)
@@ -366,6 +382,10 @@ def train(
     final_wer = eval_results.get("eval_wer")
     if final_wer is not None:
         print(f"Final WER: {final_wer:.4f} ({final_wer*100:.1f}%)")
+        untuned = next((e["eval_wer"] for e in trainer.state.log_history
+                        if e.get("step") == 0 and "eval_wer" in e), None)
+        if untuned is not None:
+            print(f"Untuned Whisper: {untuned:.4f} ({untuned*100:.1f}%)")
     else:
         print(f"Final WER: N/A")
 
@@ -446,7 +466,6 @@ def evaluate_model(model_size: str = "small", audio_path: str = None):
         dataset = load_from_disk(str(DATASET_DIR))
         val = dataset["validation"]
 
-        wer_metric = evaluate.load("wer")
         predictions = []
         references = []
 
@@ -482,7 +501,7 @@ def evaluate_model(model_size: str = "small", audio_path: str = None):
             print(f"  REF: {ref[:100]}...")
             print(f"  HYP: {pred[:100]}...")
 
-        wer = wer_metric.compute(predictions=predictions, references=references)
+        wer = corpus_wer(references, predictions)["wer"]
         print(f"\n{'='*60}")
         print(f"Fine-Tuned Model WER: {wer:.4f} ({wer*100:.1f}%)")
         print(f"{'='*60}")
@@ -508,8 +527,8 @@ if __name__ == "__main__":
     parser.add_argument("--lora-dropout", type=float, default=0.15)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--label-smoothing", type=float, default=0.1)
-    parser.add_argument("--patience", type=int, default=3)
-    parser.add_argument("--eval-steps", type=int, default=25)
+    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--eval-steps", type=int, default=50)
     parser.add_argument("--evaluate", action="store_true")
     parser.add_argument("--transcribe", type=str, default=None)
     parser.add_argument("--resume", action="store_true",
